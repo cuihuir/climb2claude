@@ -89,7 +89,7 @@ chmod 600 ~/.ssh/authorized_keys
 替换私钥路径及三个 SSH 占位符，在新客户端执行。Windows、Linux 和 macOS 的 OpenSSH 都支持这个核心命令：
 
 ```bash
-ssh -i "PRIVATE_KEY_PATH" -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -N -L 127.0.0.1:13425:127.0.0.1:3425 -p SSH_PORT SSH_USER@SSH_HOST
+ssh -C -i "PRIVATE_KEY_PATH" -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=9 -N -L 127.0.0.1:13425:127.0.0.1:3425 -p SSH_PORT SSH_USER@SSH_HOST
 ```
 
 `PRIVATE_KEY_PATH` 是本机**无 `.pub` 后缀**的私钥完整路径，例如 Linux 的 `/home/你的用户名/.ssh/claude_tunnel_client1`，或 Windows 的 `C:\Users\你的用户名\.ssh\claude_tunnel_client1`。
@@ -211,7 +211,11 @@ claude
 
 用 `/status` 核对接入状态，`/model` 检查模型菜单，发一条简短请求确认能收到回复。模型目录可访问，只说明接口可达；实际回复成功才完成使用验收。项目级设置或显式命令参数可能覆盖全局配置。
 
-自动隧道窗口显示单行上下行速率和累计流量，断线后每 5 秒重连，不重放失败请求。累计值为本次启动转发的应用字节，不含 SSH 协议开销。保持窗口打开，同一端口只开一个隧道。
+自动隧道窗口显示上下行速率和累计流量。计数取自本机转发的应用字节，压缩后这里的数字不会变小。保持窗口打开，同一端口只开一个隧道。
+
+Linux 和 Windows 默认请求 SSH 双向压缩（等同于手工命令的 `-C`），是否生效由两端协商。重复的文本和 JSON 通常受益较多，已压缩的内容收益有限。需要对比时，Linux 加 `--no-compression`，Windows 加 `-NoCompression`。更新脚本后，等在途请求结束，按 `Ctrl+C` 停止旧脚本，再按原命令启动，无需重新配置 Claude。
+
+连续 10 秒没收到 SSH 服务端数据时，客户端发送加密保活探测，允许连续 9 次无响应。保活不调用模型，也不能阻止代理或远端主动断开。SSH 退出后，脚本记录该进程运行时长，等待 5 秒再重连，不重放失败请求。
 
 Linux 还显示远端 5H / Weekly 已用比例及重置倒计时；首次连接和重连时读取，之后每 3 分钟读取一次。不发送模型保活请求。接口不可用时显示未知或 `[stale]`，不据此推断额度归零；数据是 Magpie 最近采集的快照。Windows 入口提供流量显示，未集成这套额度状态栏。
 
@@ -227,6 +231,7 @@ python3 tools/claude-ssh/magpie_tunnel.py status
 
 | 现象 | 检查与处理 |
 | --- | --- |
+| 约一分钟断一次 | 对照报错时间查看隧道窗口。若出现 `SSH exited`，看前一行错误并检查网络、代理和 SSH 服务端日志。若未退出，报错时用第 4 节的 `/v1/models` 检查可达性。若可达，优先检查 Claude、Magpie 和上游代理的请求或流式读取超时 |
 | 公钥已授权，仍提示账号密码 | 核对 `-i` 是否指向本机私钥；自定义文件名不会被 SSH 自动选中。确认公钥放在实际登录用户的 `authorized_keys` 中 |
 | 自动脚本认证失败 | 先用第 4 节手工命令验证。加密私钥先由 `ssh-add` 加载到代理；脚本不交互询问密码 |
 | 主机指纹未知或变化 | 与管理员核对，再用手工命令建立可信 `known_hosts`；不要关闭校验 |

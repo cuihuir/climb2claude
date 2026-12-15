@@ -583,7 +583,7 @@ async def stop_process(process):
             await process.wait()
 
 
-async def run_tunnel(connection, console, show_usage=True, configure=False):
+async def run_tunnel(connection, console, show_usage=True, configure=False, compression=True):
     stop = asyncio.Event()
     exit_code = 0
 
@@ -685,17 +685,21 @@ async def run_tunnel(connection, console, show_usage=True, configure=False):
             quota_task = asyncio.create_task(monitor_quota())
             console.log("Claude quota: percent used; parentheses show time until reset. Refresh every 3 minutes.")
         display_task = asyncio.create_task(display())
+        compression_mode = "yes" if compression else "no"
+        console.log(f"SSH compression requested: {compression_mode}. Keepalive: 10s, up to 9 missed replies.")
         command = ["ssh", "-NT", "-p", str(connection["ssh_port"]),
                    "-o", "ControlMaster=no", "-o", "ControlPath=none",
                    "-o", "ControlPersist=no", "-o", "ForkAfterAuthentication=no",
                    "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                    "-o", "ConnectTimeout=10", "-o", "ExitOnForwardFailure=yes",
-                   "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+                   "-o", f"Compression={compression_mode}", "-o", "TCPKeepAlive=yes",
+                   "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=9",
                    "-L", f"127.0.0.1:{backend_port}:127.0.0.1:{connection['remote_port']}",
                    f"{connection['user']}@{connection['host']}"]
         if connection.get("identity_file"):
             command[1:1] = ["-i", connection["identity_file"], "-o", "IdentitiesOnly=yes"]
         while not stop.is_set():
+            started = time.monotonic()
             process = await asyncio.create_subprocess_exec(
                 *command, stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
@@ -717,7 +721,9 @@ async def run_tunnel(connection, console, show_usage=True, configure=False):
                 await asyncio.gather(logs, waiting, ready, return_exceptions=True)
             if stop.is_set():
                 break
-            console.log(f"SSH exited ({process.returncode}); reconnecting in 5 seconds. Ctrl+C to stop.")
+            elapsed = time.monotonic() - started
+            console.log(f"SSH exited ({process.returncode}) after {elapsed:.1f}s; reconnecting in 5 seconds. "
+                        "Ctrl+C to stop.")
             process = None
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(stop.wait(), timeout=5)
@@ -743,6 +749,8 @@ def main(argv=None):
     parser.add_argument("--config", help="connection JSON path; otherwise use environment, sibling file, or saved config")
     parser.add_argument("--port", type=int, help="local gateway port for status/statusline without a connection file")
     parser.add_argument("--no-usage", action="store_true", help="show only traffic on the tunnel status line")
+    parser.add_argument("--no-compression", action="store_true",
+                        help="disable SSH compression for this tunnel (default: request compression)")
     parser.add_argument("--configure-claude", action="store_true",
                         help="configure Claude gateway, model menu, and quota status line after connecting")
     parser.add_argument("--identity-file", help="SSH private key path; encrypted keys must be loaded in ssh-agent")
@@ -781,7 +789,7 @@ def main(argv=None):
                 console.log("This tunnel is already running.")
                 return 1
             return asyncio.run(run_tunnel(connection, console, show_usage=not args.no_usage,
-                                          configure=args.configure_claude))
+                                          configure=args.configure_claude, compression=not args.no_compression))
     except KeyboardInterrupt:
         return 130
     except (OSError, ValueError) as error:

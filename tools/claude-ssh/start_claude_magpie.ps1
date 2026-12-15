@@ -1,10 +1,19 @@
 #!/usr/bin/env pwsh
 #Requires -Version 5.1
+
 <#
-Purpose: keep a private Magpie SSH tunnel with single-line traffic statistics.
-Dependencies: Windows PowerShell 5.1 or PowerShell 7, Windows OpenSSH Client.
-Effects: counts forwarded bytes on loopback, retries SSH; optional CLI settings update.
-No service, scheduled task, password storage, or subscription-token copying.
+.SYNOPSIS
+Keep a private Magpie SSH tunnel with traffic statistics and automatic reconnection.
+.DESCRIPTION
+Requires Windows PowerShell 5.1 or PowerShell 7 and Windows OpenSSH Client.
+Requests compression by default. Sends SSH keepalives after 10 seconds of
+inactivity and allows 9 unanswered probes. Retries after 5 seconds on exit.
+.PARAMETER NoCompression
+Disable SSH compression for this run, including reconnects.
+.PARAMETER ConfigureClaude
+Back up and update Claude Code settings after the gateway is ready.
+.EXAMPLE
+.\start_claude_magpie.ps1 -IdentityFile "$env:USERPROFILE\.ssh\claude_tunnel_client1"
 #>
 [CmdletBinding()]
 param(
@@ -15,7 +24,8 @@ param(
     [ValidateRange(1, 65535)][int]$RemotePort = 3425,
     [string]$ConfigPath,
     [string]$IdentityFile,
-    [switch]$ConfigureClaude
+    [switch]$ConfigureClaude,
+    [switch]$NoCompression
 )
 
 Set-StrictMode -Version Latest
@@ -570,14 +580,16 @@ try {
     Write-Log "Forwarding localhost:$LocalPort to remote Magpie. Keep this terminal open."
     Write-Log 'Requires a working SSH key and a verified known_hosts entry on this Windows machine.'
     Write-Log 'Run claude in another terminal. Press Ctrl+C to stop.'
+    $compressionMode = if ($NoCompression) { 'no' } else { 'yes' }
+    Write-Log "SSH compression requested: $compressionMode. Keepalive: 10s, up to 9 missed replies."
     $configurePending = $ConfigureClaude.IsPresent
     while ($true) {
         # SSH reports temporary bind failures without terminating this retry loop.
         $backendReady = $false
         $sshArgs = @('-NT', '-p', "$SshPort") + $identityArgs + $sshLifecycleArgs + @('-o', 'BatchMode=yes',
             '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10',
-            '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=30',
-            '-o', 'ServerAliveCountMax=3', '-L',
+            '-o', 'ExitOnForwardFailure=yes', '-o', "Compression=$compressionMode", '-o', 'TCPKeepAlive=yes',
+            '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=9', '-L',
             "127.0.0.1:${internalPort}:127.0.0.1:${RemotePort}", "${SshUser}@${SshHost}")
         $sshProcess = [System.Diagnostics.Process]::new()
         $sshProcess.StartInfo.FileName = $ssh
@@ -586,6 +598,7 @@ try {
         $sshProcess.StartInfo.CreateNoWindow = $true
         $sshProcess.StartInfo.RedirectStandardOutput = $true
         $sshProcess.StartInfo.RedirectStandardError = $true
+        $attemptClock = [System.Diagnostics.Stopwatch]::StartNew()
         $sshStarted = $sshProcess.Start()
         $script:sshReaders = @($sshProcess.StandardOutput, $sshProcess.StandardError) | ForEach-Object {
             @{ Reader = $_; Pending = $_.ReadLineAsync() }
@@ -621,7 +634,8 @@ try {
         $sshProcess.Dispose()
         $sshProcess = $null
         $sshStarted = $false
-        Write-Log "SSH exited ($exitCode); reconnecting in 5 seconds. Ctrl+C to stop."
+        $elapsed = $attemptClock.Elapsed.TotalSeconds.ToString('F1', [Globalization.CultureInfo]::InvariantCulture)
+        Write-Log "SSH exited ($exitCode) after ${elapsed}s; reconnecting in 5 seconds. Ctrl+C to stop."
         Wait-TrafficDelay 5000
     }
 }
